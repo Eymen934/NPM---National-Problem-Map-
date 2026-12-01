@@ -1,0 +1,2029 @@
+/**
+ * =========================================================================
+ * NATIONAL PROBLEM MAP (NPM) - GOVTECH COMMAND CENTER ENGINE (v6.0-PRO)
+ * Kamu & Akıllı Şehir Saha Yönetim Platformu Motoru
+ * =========================================================================
+ */
+
+// SİSTEM DURUMU (GLOBAL STATE)
+const AppState = {
+    issues: [],
+    currentRole: 'citizen', // 'citizen' | 'official'
+    mapInstance: null,
+    markerClusterGroup: null,
+    fleetLayerGroup: null,
+    heatLayer: null,
+    gpsRadiusCircle: null,
+    userGpsCoords: null,
+    activeRadiusKm: null,
+
+    baseLayers: {},
+    activeBaseLayer: 'satellite',
+    markersMap: new Map(), // ticketId -> L.Marker
+    draftMarker: null,
+    userLocationMarker: null,
+
+    // Filtreler
+    categoryFilter: 'all',
+    statusFilter: 'all',
+    regionFilter: 'all',
+    searchQuery: '',
+    polygonFilterLayer: null,
+    polygonPoints: [],
+    isDrawingPolygon: false,
+
+    // Katman Anahtarları
+    isHeatmapActive: false,
+    isClusterActive: true,
+    isFleetActive: false,
+
+    // Rate Limiting (Spam Koruması)
+    lastSubmissionTime: 0,
+    rateLimitCooldownSec: 45,
+    cooldownInterval: null,
+
+    // Çözüm Karşılaştırma Modalı
+    currentBeforeAfterIssue: null,
+
+    // Chart Örnekleri
+    deptChart: null,
+    severityChart: null,
+    trendChart: null
+};
+
+// =========================================================================
+// YARDIMCI BİÇİMLENDİRİCİLER
+// =========================================================================
+function escapeHtml(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function formatIssueDate(isoDate) {
+    if (!isoDate) return 'Tarih yok';
+    const d = new Date(isoDate);
+    if (Number.isNaN(d.getTime())) return 'Tarih yok';
+    return new Intl.DateTimeFormat('tr-TR', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit'
+    }).format(d);
+}
+
+function formatShortDepartment(department) {
+    if (!department) return 'Genel Birim';
+    const map = {
+        'Fen İşleri Dairesi Bşk.': 'Fen İşleri',
+        'UKOME / Ulaşım Dairesi Bşk.': 'UKOME / Ulaşım',
+        'Çevre Koruma ve Kontrol Dairesi Bşk.': 'Çevre Koruma',
+        'Enerji Dağıtım & TEDAŞ / Aydınlatma Şb.': 'Enerji & TEDAŞ',
+        'AFAD & İtfaiye Dairesi Bşk.': 'AFAD & İtfaiye',
+        'Park ve Bahçeler / Veteriner İşleri Md.': 'Park & Bahçeler',
+        'Zabıta Dairesi Bşk. & İl Emniyet': 'Zabıta & Emniyet'
+    };
+    return map[department] || department.split(' ').slice(0, 2).join(' ').replace(/\/$/, '').trim();
+}
+
+function formatOperationalState(status) {
+    if (status === 'resolved') return { label: 'Tamamlandı', cls: 'resolved' };
+    if (status === 'dispatched') return { label: 'Ekip Sahada', cls: 'dispatched' };
+    return { label: 'Planlamada', cls: 'open' };
+}
+
+// =========================================================================
+// 1. BAŞLATMA & VERİ SENKRONİZASYONU
+// =========================================================================
+document.addEventListener('DOMContentLoaded', () => {
+    initDatabase();
+    initLeafletEngine();
+    initLiveTicker();
+    setupEventListeners();
+    updateSlaStatuses();
+    renderAll();
+    checkUrlHashDeepLink();
+
+    // Her 30 saniyede bir SLA sayaçlarını ve istatistikleri güncelle
+    setInterval(() => {
+        updateSlaStatuses();
+        updateBentoStats();
+    }, 30000);
+});
+
+function initDatabase() {
+    const stored = localStorage.getItem('gpm_gov_database_v6');
+    if (stored) {
+        try {
+            AppState.issues = JSON.parse(stored);
+        } catch (e) {
+            console.warn('Veri okuma hatası, başlangıç verisi yükleniyor.', e);
+            AppState.issues = [...SEED_ISSUES];
+            saveDatabase();
+        }
+    } else {
+        AppState.issues = [...SEED_ISSUES];
+        saveDatabase();
+    }
+}
+
+function saveDatabase() {
+    localStorage.setItem('gpm_gov_database_v6', JSON.stringify(AppState.issues));
+}
+
+function resetDemoData() {
+    if (confirm('Tüm değişiklikler sıfırlanacak ve 25 adet başlangıç demo verisi yüklenecektir. Emin misiniz?')) {
+        localStorage.removeItem('gpm_gov_database_v6');
+        AppState.issues = JSON.parse(JSON.stringify(SEED_ISSUES));
+        saveDatabase();
+        updateSlaStatuses();
+        renderAll();
+        showToast('Sistem demo verileri fabrika ayarlarına sıfırlandı.');
+    }
+}
+
+// =========================================================================
+// 2. LEAFLET HARİTA MOTORU & DOĞRUDAN URL ALTLIK KATMANLARI
+// =========================================================================
+function initLeafletEngine() {
+    if (typeof L === 'undefined') {
+        const mapEl = document.getElementById('leaflet-gov-map');
+        if (mapEl) {
+            mapEl.innerHTML = '<div style="height:100%;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:13px;font-weight:500;">Harita katmanı yükleniyor (internet bağlantısı gerektirir)...</div>';
+        }
+        return;
+    }
+
+    // Haritayı İzmir merkezli başlat
+    AppState.mapInstance = L.map('leaflet-gov-map', {
+        zoomControl: false,
+        attributionControl: false
+    }).setView([38.4237, 27.1428], 11);
+
+    // Zoom kontrolünü sağ alta al
+    L.control.zoom({ position: 'bottomright' }).addTo(AppState.mapInstance);
+
+    // Doğrudan ve kesintisiz çalışan tile altlıkları
+    AppState.baseLayers['satellite'] = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        maxZoom: 19,
+        attribution: '&copy; Esri World Imagery'
+    });
+
+    AppState.baseLayers['osm'] = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors'
+    });
+
+    AppState.baseLayers['dark'] = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        subdomains: 'abcd',
+        attribution: '&copy; CartoDB'
+    });
+
+    // Varsayılan İzmir uydu altlığını ekle
+    AppState.baseLayers[AppState.activeBaseLayer].addTo(AppState.mapInstance);
+
+    // Marker Cluster Katmanı
+    AppState.markerClusterGroup = typeof L.markerClusterGroup === 'function'
+        ? L.markerClusterGroup({
+            spiderfyOnMaxZoom: true,
+            showCoverageOnHover: false,
+            zoomToBoundsOnClick: true,
+            maxClusterRadius: 40
+        })
+        : L.layerGroup();
+    AppState.mapInstance.addLayer(AppState.markerClusterGroup);
+
+    // Saha Ekipleri & Araç Filosu Katmanı
+    AppState.fleetLayerGroup = L.layerGroup();
+
+    // Harita Tıklama Dinleyicisi
+    AppState.mapInstance.on('click', handleMapClick);
+
+    // Koordinat Canlı Takipçisi (Status Strip)
+    AppState.mapInstance.on('mousemove', (e) => {
+        const coordSpan = document.getElementById('status-coord-val');
+        if (coordSpan) {
+            coordSpan.innerText = `${e.latlng.lat.toFixed(5)}, ${e.latlng.lng.toFixed(5)}`;
+        }
+    });
+}
+
+function switchBaseLayer(layerKey) {
+    if (AppState.activeBaseLayer === layerKey || !AppState.baseLayers[layerKey] || !AppState.mapInstance) return;
+    AppState.mapInstance.removeLayer(AppState.baseLayers[AppState.activeBaseLayer]);
+    AppState.baseLayers[layerKey].addTo(AppState.mapInstance);
+    AppState.activeBaseLayer = layerKey;
+
+    document.querySelectorAll('.map-hud-top-right .hud-btn[data-layer]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.layer === layerKey);
+    });
+}
+
+function jumpToRegion(regionKey) {
+    const reg = QUICK_REGIONS[regionKey];
+    if (!reg) return;
+
+    AppState.regionFilter = regionKey;
+    if (AppState.mapInstance) {
+        AppState.mapInstance.flyTo(reg.center, reg.zoom, { duration: 1.2 });
+    }
+
+    const statusAddr = document.getElementById('status-address-val');
+    if (statusAddr) statusAddr.innerText = reg.name;
+
+    renderAll();
+    showToast(`Bölgeye odaklanıldı: ${reg.name}`);
+}
+
+// =========================================================================
+// 3. TERS COĞRAFİ KODLAMA (REVERSE GEOCODING) & HARİTA TIKLAMA
+// =========================================================================
+async function handleMapClick(e) {
+    if (AppState.isDrawingPolygon) {
+        addPolygonPoint(e.latlng);
+        return;
+    }
+
+    const { lat, lng } = e.latlng;
+    setDraftMarker(lat, lng);
+
+    showToast('Konum koordinatları alınıyor, adres taranıyor...');
+    const geoInfo = await reverseGeocodeNominatim(lat, lng);
+    fillFormAddress(geoInfo, lat, lng);
+}
+
+async function reverseGeocodeNominatim(lat, lng) {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&accept-language=tr`;
+    try {
+        const res = await fetch(url, {
+            headers: { 'User-Agent': 'NPM-GovTech-SmartCity-App/6.0' }
+        });
+        if (!res.ok) throw new Error('API yanıt vermedi');
+        const data = await res.json();
+        const addr = data.address || {};
+
+        const province = addr.province || addr.city || addr.state || 'İzmir';
+        const district = addr.town || addr.district || addr.county || addr.city_district || 'Konak';
+        const neighborhood = addr.suburb || addr.neighbourhood || addr.quarter || 'Merkez';
+        const street = addr.road || addr.pedestrian || addr.street || `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+
+        return { province, district, neighborhood, street, displayName: data.display_name };
+    } catch (err) {
+        console.warn('Ters geocoding çevrimdışı fallback:', err);
+        return {
+            province: 'İzmir',
+            district: 'Konak',
+            neighborhood: 'Merkez Bölgesi',
+            street: `Saha Koordinatı: ${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+            displayName: `Koordinat: ${lat.toFixed(5)}, ${lng.toFixed(5)}`
+        };
+    }
+}
+
+function fillFormAddress(info, lat, lng) {
+    const addrInput = document.getElementById('new-issue-address');
+    const coordInput = document.getElementById('new-issue-coords');
+    const provInput = document.getElementById('new-issue-province');
+    const distInput = document.getElementById('new-issue-district');
+
+    if (addrInput) addrInput.value = `${info.neighborhood}, ${info.street}`;
+    if (coordInput) coordInput.value = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    if (provInput) provInput.value = info.province;
+    if (distInput) distInput.value = info.district;
+
+    const addressSpan = document.getElementById('status-address-val');
+    if (addressSpan) addressSpan.innerText = `${info.district} / ${info.neighborhood}`;
+
+    const statusBox = document.getElementById('form-location-status');
+    if (statusBox) {
+        statusBox.className = 'routing-preview-box verified';
+        statusBox.innerHTML = `
+            <i class="fa-solid fa-location-dot"></i>
+            <div class="routing-preview-text">
+                <strong>Konum Doğrulandı</strong>
+                <span>${escapeHtml(info.province)} / ${escapeHtml(info.district)} - ${escapeHtml(info.neighborhood)} (${lat.toFixed(4)}, ${lng.toFixed(4)})</span>
+            </div>
+        `;
+    }
+}
+
+function setDraftMarker(lat, lng) {
+    if (AppState.draftMarker) {
+        AppState.mapInstance.removeLayer(AppState.draftMarker);
+    }
+    const draftIcon = L.divIcon({
+        className: 'custom-draft-pin',
+        html: `
+            <div style="
+                background: #2563eb;
+                width: 18px;
+                height: 18px;
+                border-radius: 50%;
+                border: 3px solid #ffffff;
+                box-shadow: 0 3px 10px rgba(37, 99, 235, 0.45);
+            "></div>
+        `,
+        iconSize: [18, 18],
+        iconAnchor: [9, 9]
+    });
+    AppState.draftMarker = L.marker([lat, lng], { icon: draftIcon, draggable: true }).addTo(AppState.mapInstance);
+
+    AppState.draftMarker.on('dragend', async (ev) => {
+        const pos = ev.target.getLatLng();
+        const info = await reverseGeocodeNominatim(pos.lat, pos.lng);
+        fillFormAddress(info, pos.lat, pos.lng);
+    });
+}
+
+// =========================================================================
+// 4. CANLI GPS KONUM BULUCU & "YAKINIMDAKİ VAKALAR" RADAR ÇEMBERİ
+// =========================================================================
+function locateUserGps() {
+    if (!navigator.geolocation) {
+        showToast('Tarayıcınız GPS konum servisini desteklemiyor.');
+        return;
+    }
+
+    showToast('GPS konumunuz tespit ediliyor...');
+
+    navigator.geolocation.getCurrentPosition(
+        (pos) => {
+            const lat = pos.coords.latitude;
+            const lng = pos.coords.longitude;
+            AppState.userGpsCoords = [lat, lng];
+
+            AppState.mapInstance.flyTo([lat, lng], 15, { duration: 1.5 });
+
+            if (AppState.userLocationMarker) {
+                AppState.mapInstance.removeLayer(AppState.userLocationMarker);
+            }
+
+            const userIcon = L.divIcon({
+                className: 'user-gps-marker',
+                html: `
+                    <div style="
+                        width: 18px;
+                        height: 18px;
+                        background: #2563eb;
+                        border: 3px solid #ffffff;
+                        border-radius: 50%;
+                        box-shadow: 0 3px 10px rgba(37, 99, 235, 0.5);
+                    "></div>
+                `,
+                iconSize: [18, 18],
+                iconAnchor: [9, 9]
+            });
+
+            AppState.userLocationMarker = L.marker([lat, lng], { icon: userIcon })
+                .addTo(AppState.mapInstance)
+                .bindPopup('<b>Sizin Konumunuz</b><br>GPS ile anlık tespit edildi.')
+                .openPopup();
+
+            showToast('Konumunuz bulundu. Yakındaki vakaları yarıçap filtresiyle tarayabilirsiniz.');
+        },
+        (err) => {
+            console.warn('GPS hatası:', err);
+            const fallbackLat = 38.4358;
+            const fallbackLng = 27.1422;
+            AppState.userGpsCoords = [fallbackLat, fallbackLng];
+            AppState.mapInstance.flyTo([fallbackLat, fallbackLng], 14);
+            showToast('Saha koordinat merkezine (İzmir / Konak) konumlandınız.');
+        },
+        { enableHighAccuracy: true, timeout: 6000 }
+    );
+}
+
+function setGpsRadiusFilter(radiusKm) {
+    const center = AppState.userGpsCoords || [38.4358, 27.1422];
+
+    if (AppState.gpsRadiusCircle && AppState.mapInstance) {
+        AppState.mapInstance.removeLayer(AppState.gpsRadiusCircle);
+        AppState.gpsRadiusCircle = null;
+    }
+
+    if (!radiusKm || radiusKm === 'all') {
+        AppState.activeRadiusKm = null;
+        renderAll();
+        showToast('Yarıçap filtresi kapatıldı, tüm harita listeleniyor.');
+        return;
+    }
+
+    const radiusMeters = parseFloat(radiusKm) * 1000;
+    AppState.activeRadiusKm = parseFloat(radiusKm);
+
+    if (AppState.mapInstance && typeof L !== 'undefined') {
+        AppState.gpsRadiusCircle = L.circle(center, {
+            radius: radiusMeters,
+            color: '#2563eb',
+            fillColor: '#3b82f6',
+            fillOpacity: 0.12,
+            weight: 2,
+            dashArray: '6, 6'
+        }).addTo(AppState.mapInstance);
+
+        AppState.mapInstance.fitBounds(AppState.gpsRadiusCircle.getBounds(), { padding: [20, 20] });
+    }
+    renderAll();
+
+    const count = getFilteredIssues().length;
+    showToast(`${radiusKm} km yarıçap radarı aktif: Bölgede ${count} vaka tespit edildi.`);
+}
+
+// =========================================================================
+// 5. SAHA ARAÇLARI & EKİP FİLOSU CANLI KATMANI (FLEET TRACKING)
+// =========================================================================
+function toggleFleetLayer() {
+    if (!AppState.mapInstance || !AppState.fleetLayerGroup) {
+        showToast('Harita katmanı hazır değil.');
+        return;
+    }
+    AppState.isFleetActive = !AppState.isFleetActive;
+    const btn = document.getElementById('hud-btn-fleet');
+
+    if (AppState.isFleetActive) {
+        btn.classList.add('fleet-active');
+        renderFleetVehicles();
+        AppState.mapInstance.addLayer(AppState.fleetLayerGroup);
+        showToast('Saha ekipleri ve araç filosu katmanı açıldı.');
+    } else {
+        btn.classList.remove('fleet-active');
+        AppState.mapInstance.removeLayer(AppState.fleetLayerGroup);
+        showToast('Saha araç filosu katmanı gizlendi.');
+    }
+}
+
+function renderFleetVehicles() {
+    if (!AppState.fleetLayerGroup || typeof L === 'undefined') return;
+    AppState.fleetLayerGroup.clearLayers();
+
+    FLEET_VEHICLES.forEach(veh => {
+        const pinHtml = `
+            <div class="gpm-fleet-pin">
+                <div class="fleet-pin-core ${veh.status}">
+                    <i class="${veh.icon}"></i>
+                </div>
+            </div>
+        `;
+
+        const fleetIcon = L.divIcon({
+            className: 'custom-fleet-icon',
+            html: pinHtml,
+            iconSize: [34, 34],
+            iconAnchor: [17, 17],
+            popupAnchor: [0, -17]
+        });
+
+        const statusLabel = veh.status === 'working'
+            ? 'Müdahalede'
+            : (veh.status === 'enroute' ? 'İntikal Halinde' : 'Müsait (Devriye)');
+
+        const popupContent = `
+            <div class="fleet-popup-card">
+                <div class="fleet-popup-header">
+                    <span class="ticket-tag">${escapeHtml(veh.id)}</span>
+                    <span class="fleet-status-pill ${veh.status}">${statusLabel}</span>
+                </div>
+                <h4 class="fleet-popup-title">${escapeHtml(veh.name)}</h4>
+                <div class="fleet-popup-meta">
+                    <div><strong>Plaka:</strong> ${escapeHtml(veh.plate)}</div>
+                    <div><strong>Telsiz Kodu:</strong> ${escapeHtml(veh.radioCode)}</div>
+                    <div><strong>Personel:</strong> ${escapeHtml(veh.driver)}</div>
+                    <div><strong>Hız / Durum:</strong> ${escapeHtml(veh.speed)}</div>
+                    ${veh.assignedIssueId ? `<div class="fleet-assigned-note"><strong>Atanan Görev:</strong> ${escapeHtml(veh.assignedIssueId)}</div>` : ''}
+                </div>
+                ${veh.assignedIssueId ? `
+                    <button class="popup-btn" style="width:100%;" onclick="focusOnIssue('${escapeHtml(veh.assignedIssueId)}')">
+                        <i class="fa-solid fa-bullseye"></i> İlgili Vakaya Odaklan
+                    </button>
+                ` : ''}
+            </div>
+        `;
+
+        const marker = L.marker([veh.lat, veh.lng], { icon: fleetIcon })
+            .bindPopup(popupContent, { maxWidth: 280 });
+
+        AppState.fleetLayerGroup.addLayer(marker);
+    });
+}
+
+// =========================================================================
+// 6. SLA (MÜDAHALE SÜRESİ) & YAPAY ZEKA (AI) ÖNCELİK SKORU HESABI
+// =========================================================================
+function updateSlaStatuses() {
+    const now = Date.now();
+    let breachedCount = 0;
+
+    AppState.issues.forEach(issue => {
+        const createdMs = new Date(issue.createdAt).getTime();
+        const elapsedHours = (now - createdMs) / (3600 * 1000);
+        issue.elapsedHours = elapsedHours;
+
+        const slaLimit = SLA_LIMITS[issue.severity] || 72;
+        issue.slaLimit = slaLimit;
+
+        if (issue.status === 'resolved') {
+            issue.slaStatus = 'resolved';
+        } else if (elapsedHours > slaLimit) {
+            issue.slaStatus = 'breached';
+            breachedCount++;
+        } else if (elapsedHours > slaLimit * 0.75) {
+            issue.slaStatus = 'warning';
+        } else {
+            issue.slaStatus = 'ok';
+        }
+
+        issue.aiScore = calculateAiScore(issue);
+    });
+
+    const slaCounter = document.getElementById('stat-sla-breached');
+    if (slaCounter) slaCounter.innerText = breachedCount;
+}
+
+function calculateAiScore(issue) {
+    if (issue.status === 'resolved') return 10;
+
+    let base = 30;
+    if (issue.severity === 'danger') base = 60;
+    else if (issue.severity === 'warning') base = 40;
+
+    const votePoints = Math.min(25, (issue.votes || 1) * 1.5);
+    const slaPoints = issue.slaStatus === 'breached' ? 20 : (issue.slaStatus === 'warning' ? 10 : 0);
+
+    return Math.min(100, Math.round(base + votePoints + slaPoints));
+}
+
+function formatSlaBadge(issue) {
+    if (issue.status === 'resolved') {
+        return `<span class="sla-indicator-badge ok"><i class="fa-solid fa-circle-check"></i> Çözüldü</span>`;
+    }
+
+    const elapsed = Math.floor(issue.elapsedHours || 0);
+    const limit = issue.slaLimit || 24;
+
+    if (issue.slaStatus === 'breached') {
+        const overHours = Math.floor(issue.elapsedHours - limit);
+        return `<span class="sla-indicator-badge breached"><i class="fa-solid fa-triangle-exclamation"></i> SLA İHLALİ (+${overHours} Sa)</span>`;
+    } else if (issue.slaStatus === 'warning') {
+        const remainHours = Math.max(0, Math.floor(limit - issue.elapsedHours));
+        return `<span class="sla-indicator-badge warning"><i class="fa-solid fa-clock"></i> SLA Uyarısı (${remainHours} Sa kaldı)</span>`;
+    } else {
+        return `<span class="sla-indicator-badge ok"><i class="fa-solid fa-stopwatch"></i> SLA Normal (${elapsed}/${limit} Sa)</span>`;
+    }
+}
+
+// =========================================================================
+// 7. MÜKERRER BİLDİRİM ÖNLEYİCİ (HAVERSINE 60M YAKINLIK KONTROLÜ)
+// =========================================================================
+function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
+    const R = 6371e3;
+    const φ1 = lat1 * Math.PI / 180;
+    const φ2 = lat2 * Math.PI / 180;
+    const Δφ = (lat2 - lat1) * Math.PI / 180;
+    const Δλ = (lon2 - lon1) * Math.PI / 180;
+
+    const a = Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
+              Math.cos(φ1) * Math.cos(φ2) *
+              Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+}
+
+function checkForDuplicateIssue(targetLat, targetLng, targetCategory) {
+    const PROXIMITY_RADIUS_METERS = 60;
+
+    for (const issue of AppState.issues) {
+        if (issue.status !== 'resolved' && issue.category === targetCategory) {
+            const dist = calculateDistanceMeters(targetLat, targetLng, issue.lat, issue.lng);
+            if (dist <= PROXIMITY_RADIUS_METERS) {
+                return { isDuplicate: true, existingIssue: issue, distance: Math.round(dist) };
+            }
+        }
+    }
+    return { isDuplicate: false };
+}
+
+// =========================================================================
+// 8. ROL DEĞİŞTİRİCİ (ROLE SWITCHER)
+// =========================================================================
+function switchRole(role) {
+    AppState.currentRole = role;
+    const body = document.body;
+
+    const citizenBtn = document.getElementById('role-btn-citizen');
+    const officialBtn = document.getElementById('role-btn-official');
+
+    if (role === 'official') {
+        body.classList.add('official-mode-active');
+        if (officialBtn) officialBtn.classList.add('active');
+        if (citizenBtn) citizenBtn.classList.remove('active');
+        showToast('Kamu Yetkilisi Modu etkinleştirildi. Saha yönetim aksiyonları açıldı.');
+    } else {
+        body.classList.remove('official-mode-active');
+        if (citizenBtn) citizenBtn.classList.add('active');
+        if (officialBtn) officialBtn.classList.remove('active');
+        showToast('Vatandaş Görünümü moduna geçildi.');
+    }
+
+    renderAll();
+}
+
+// =========================================================================
+// 9. FİLTRELEME & HARİTA VE LİSTE RENDER MOTORU
+// =========================================================================
+function setStatusFilter(statusKey) {
+    AppState.statusFilter = statusKey || 'all';
+    document.querySelectorAll('.status-filter-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.status === AppState.statusFilter);
+    });
+    renderAll();
+}
+
+function getFilteredIssues() {
+    return AppState.issues.filter(issue => {
+        if (AppState.categoryFilter !== 'all' && issue.category !== AppState.categoryFilter) return false;
+
+        if (AppState.statusFilter === 'open' && issue.status !== 'open') return false;
+        if (AppState.statusFilter === 'dispatched' && issue.status !== 'dispatched') return false;
+        if (AppState.statusFilter === 'planned' && issue.status === 'resolved') return false;
+        if (AppState.statusFilter === 'critical' && (issue.severity !== 'danger' || issue.status === 'resolved')) return false;
+        if (AppState.statusFilter === 'resolved' && issue.status !== 'resolved') return false;
+        if (AppState.statusFilter === 'breached' && issue.slaStatus !== 'breached') return false;
+
+        if (AppState.regionFilter !== 'all') {
+            if (AppState.regionFilter === 'izmir' && issue.province !== 'İzmir') return false;
+            if (AppState.regionFilter === 'alsancak' && (issue.district !== 'Konak' || !issue.neighborhood.includes('Alsancak'))) return false;
+            if (AppState.regionFilter === 'bornova' && issue.district !== 'Bornova') return false;
+            if (AppState.regionFilter === 'karsiyaka' && issue.district !== 'Karşıyaka') return false;
+            if (AppState.regionFilter === 'istanbul' && issue.province !== 'İstanbul') return false;
+            if (AppState.regionFilter === 'ankara' && issue.province !== 'Ankara') return false;
+        }
+
+        if (AppState.searchQuery) {
+            const q = AppState.searchQuery.toLowerCase();
+            const matchText = (issue.title + issue.desc + issue.id + issue.neighborhood + issue.district + issue.department).toLowerCase();
+            if (!matchText.includes(q)) return false;
+        }
+
+        if (AppState.polygonPoints.length >= 3) {
+            if (!isPointInsidePolygon([issue.lat, issue.lng], AppState.polygonPoints)) {
+                return false;
+            }
+        }
+
+        if (AppState.activeRadiusKm && AppState.userGpsCoords) {
+            const distMeters = calculateDistanceMeters(AppState.userGpsCoords[0], AppState.userGpsCoords[1], issue.lat, issue.lng);
+            if (distMeters > AppState.activeRadiusKm * 1000) {
+                return false;
+            }
+        }
+
+        return true;
+    });
+}
+
+function renderAll() {
+    renderMarkers();
+    renderIssueStream();
+    renderAiRecommendations();
+    updateBentoStats();
+    renderDepartmentWorkloadCards();
+    if (AppState.isHeatmapActive) renderHeatmap();
+    if (AppState.isFleetActive) renderFleetVehicles();
+}
+
+function renderDepartmentWorkloadCards() {
+    const container = document.getElementById('dept-workload-container');
+    if (!container) return;
+
+    container.innerHTML = '';
+
+    Object.keys(DEPARTMENT_ROUTING).forEach(cat => {
+        const route = DEPARTMENT_ROUTING[cat];
+        const openCount = AppState.issues.filter(i => i.department === route.department && i.status !== 'resolved').length;
+        const totalDeptCount = AppState.issues.filter(i => i.department === route.department).length;
+
+        const item = document.createElement('div');
+        item.className = 'dept-workload-item';
+        item.innerHTML = `
+            <div class="dept-workload-top">
+                <span style="color:${route.color};"><i class="${route.icon}"></i> ${escapeHtml(route.department)}</span>
+                <span class="dept-open-badge ${openCount > 3 ? 'busy' : ''}">
+                    ${openCount} Açık İş
+                </span>
+            </div>
+            <div class="dept-workload-sub">
+                ${escapeHtml(route.subUnit)} · Toplam Vaka: ${totalDeptCount}
+            </div>
+        `;
+
+        item.onclick = () => {
+            AppState.categoryFilter = cat;
+            document.querySelectorAll('.cat-pill').forEach(p => p.classList.toggle('active', p.dataset.cat === cat));
+            document.querySelector('.nav-tab-btn[data-target="tab-feed"]').click();
+            renderAll();
+        };
+
+        container.appendChild(item);
+    });
+}
+
+function renderAiRecommendations() {
+    const chipsContainer = document.getElementById('ai-recommendation-chips');
+    if (!chipsContainer) return;
+
+    chipsContainer.innerHTML = '';
+
+    const top3 = [...AppState.issues]
+        .filter(i => i.status !== 'resolved')
+        .sort((a, b) => (b.aiScore || 0) - (a.aiScore || 0))
+        .slice(0, 3);
+
+    top3.forEach(issue => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'ai-chip';
+        chip.innerHTML = `
+            <span class="score">%${issue.aiScore}</span>
+            <span class="ai-chip-label">${escapeHtml(issue.id)}: ${escapeHtml(issue.title)}</span>
+            <i class="fa-solid fa-arrow-right" style="font-size:10px; flex-shrink:0;"></i>
+        `;
+        chip.onclick = () => focusOnIssue(issue.id);
+        chipsContainer.appendChild(chip);
+    });
+}
+
+function renderMarkers() {
+    if (!AppState.markerClusterGroup || typeof L === 'undefined') return;
+    AppState.markerClusterGroup.clearLayers();
+    AppState.markersMap.clear();
+
+    const filtered = getFilteredIssues();
+
+    filtered.forEach(issue => {
+        const routeData = DEPARTMENT_ROUTING[issue.category] || { color: '#2563eb', icon: 'fa-solid fa-circle-exclamation' };
+
+        let pinColor = routeData.color;
+        const isBreached = issue.slaStatus === 'breached';
+        const isResolved = issue.status === 'resolved';
+
+        if (isResolved) pinColor = '#10b981';
+        else if (isBreached || issue.severity === 'danger') pinColor = '#ef4444';
+
+        const customPin = L.divIcon({
+            className: 'gpm-pin-wrapper',
+            html: `
+                <div style="
+                    position: relative;
+                    width: 36px;
+                    height: 36px;
+                    background: ${pinColor};
+                    border: 2.5px solid #ffffff;
+                    border-radius: 50% 50% 50% 0;
+                    transform: rotate(-45deg);
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.35);
+                ">
+                    <div style="transform: rotate(45deg); color: #ffffff; font-size: 13px;">
+                        <i class="${isResolved ? 'fa-solid fa-check' : routeData.icon}"></i>
+                    </div>
+                </div>
+            `,
+            iconSize: [36, 36],
+            iconAnchor: [18, 36],
+            popupAnchor: [0, -36]
+        });
+
+        const marker = L.marker([issue.lat, issue.lng], { icon: customPin });
+
+        const commentsHtml = (issue.notes || []).map(n => `
+            <div class="comment-bubble ${n.author.includes('Yetkili') || n.author.includes('Ekip') || n.author.includes('SLA') ? 'official' : 'citizen'}">
+                <strong>${escapeHtml(n.author)}:</strong> ${escapeHtml(n.text)}
+            </div>
+        `).join('');
+
+        const popupHtml = `
+            <div class="popup-gov-card">
+                <div class="popup-badge-row">
+                    <span class="ticket-tag">${escapeHtml(issue.id)}</span>
+                    <span class="ai-priority-badge"><i class="fa-solid fa-brain"></i> %${issue.aiScore || 85}</span>
+                    ${formatSlaBadge(issue)}
+                </div>
+                ${issue.photoBefore ? `<img src="${escapeHtml(issue.photoBefore)}" class="popup-img-thumb" alt="Sorun Görseli">` : ''}
+                <div class="popup-title">${escapeHtml(issue.title)}</div>
+                <div class="popup-desc">${escapeHtml(issue.desc)}</div>
+                <div class="popup-meta-info">
+                    <div><strong>İlgili Birim:</strong> ${escapeHtml(issue.department)}</div>
+                    <div><strong>Konum:</strong> ${escapeHtml(issue.province)} / ${escapeHtml(issue.district)} - ${escapeHtml(issue.neighborhood)}</div>
+                    <div><strong>Tarih:</strong> ${formatIssueDate(issue.createdAt)} · <strong>Destek:</strong> ${issue.votes || 0} Beğeni</div>
+                    ${issue.assignedTeam ? `<div><strong>Sevk Edilen Ekip:</strong> ${escapeHtml(issue.assignedTeam)} (${escapeHtml(issue.workOrderNo)})</div>` : ''}
+                </div>
+
+                <div class="popup-comments-heading">
+                    <i class="fa-solid fa-comments"></i> Saha Güncellemeleri (${(issue.notes || []).length}):
+                </div>
+                <div class="comment-thread-box">
+                    ${commentsHtml || '<div class="popup-empty-comments">Henüz güncelleme eklenmedi.</div>'}
+                </div>
+
+                <div class="comment-input-row">
+                    <input type="text" id="popup-comment-input-${escapeHtml(issue.id)}" placeholder="Durum notu / yorum yaz..." class="gov-input" style="padding:6px 10px; font-size:11.5px;">
+                    <button class="popup-btn" style="flex:none; padding:6px 11px;" onclick="handleAddCommentFromPopup('${escapeHtml(issue.id)}')">
+                        <i class="fa-solid fa-paper-plane"></i>
+                    </button>
+                </div>
+
+                <div class="popup-actions-grid">
+                    <button class="popup-btn" onclick="copyTicketDeepLink('${escapeHtml(issue.id)}')"><i class="fa-solid fa-share-nodes"></i> Paylaş</button>
+                    ${issue.status === 'resolved' ? `<button class="popup-btn btn-success-outline" onclick="openBeforeAfterModal('${escapeHtml(issue.id)}')"><i class="fa-solid fa-images"></i> Öncesi / Sonrası</button>` : ''}
+                    ${AppState.currentRole === 'official'
+                        ? `<button class="popup-btn btn-official-action" onclick="openOfficialActionModal('${escapeHtml(issue.id)}')"><i class="fa-solid fa-user-gear"></i> Saha Yönetimi</button>`
+                        : `<button class="popup-btn" onclick="upvoteIssue('${escapeHtml(issue.id)}')"><i class="fa-solid fa-thumbs-up"></i> Destekle (+1)</button>`}
+                </div>
+            </div>
+        `;
+
+        marker.bindPopup(popupHtml, { maxWidth: 325 });
+        AppState.markerClusterGroup.addLayer(marker);
+        AppState.markersMap.set(issue.id, marker);
+    });
+}
+
+function renderIssueStream() {
+    const listContainer = document.getElementById('live-issue-stream');
+    if (!listContainer) return;
+    listContainer.innerHTML = '';
+
+    const filtered = getFilteredIssues();
+
+    if (filtered.length === 0) {
+        listContainer.innerHTML = `
+            <div style="text-align:center; padding:36px 20px; color:var(--text-muted); font-size:12.5px;">
+                <i class="fa-solid fa-filter-circle-xmark" style="font-size:24px; margin-bottom:8px; display:block; color:var(--text-muted);"></i>
+                Seçilen filtrelere veya arama kriterine uygun vaka kaydı bulunamadı.
+            </div>
+        `;
+        return;
+    }
+
+    filtered.forEach(issue => {
+        const itemNode = document.createElement('div');
+        const slaClass = issue.slaStatus === 'breached'
+            ? 'sla-breached'
+            : (issue.status === 'resolved' ? 'resolved' : (issue.status === 'dispatched' ? 'dispatched' : ''));
+        itemNode.className = `issue-node ${slaClass}`;
+
+        const commentsCount = (issue.notes || []).length;
+        const shortDept = formatShortDepartment(issue.department);
+        const formattedDate = formatIssueDate(issue.createdAt);
+        const opState = formatOperationalState(issue.status);
+
+        itemNode.innerHTML = `
+            <div class="issue-node-header">
+                <div class="issue-header-left">
+                    <span class="ticket-tag">${escapeHtml(issue.id)}</span>
+                    <span class="ai-priority-badge"><i class="fa-solid fa-brain"></i> %${issue.aiScore || 85}</span>
+                </div>
+                ${formatSlaBadge(issue)}
+            </div>
+            <div class="issue-node-title">${escapeHtml(issue.title)}</div>
+            <div class="issue-node-desc">${escapeHtml(issue.desc)}</div>
+            <div class="issue-meta-row">
+                <div class="issue-meta-left">
+                    <span class="dept-badge"><i class="fa-solid fa-building-columns"></i> ${escapeHtml(shortDept)}</span>
+                    <span class="issue-location-text"><i class="fa-solid fa-location-dot"></i> ${escapeHtml(issue.district)} / ${escapeHtml(issue.neighborhood.replace(' Mah.', ''))}</span>
+                </div>
+                <span class="issue-date-text"><i class="fa-regular fa-clock"></i> ${formattedDate}</span>
+            </div>
+            <div class="issue-node-footer">
+                <div class="issue-engagement-group">
+                    <button type="button" class="engagement-stat engagement-like-btn" onclick="event.stopPropagation(); upvoteIssue('${escapeHtml(issue.id)}');" title="Vakayı destekle">
+                        <i class="fa-solid fa-thumbs-up"></i>
+                        <span>${issue.votes || 0}</span>
+                    </button>
+                    <span class="engagement-stat" title="Yorum ve saha notu sayısı">
+                        <i class="fa-solid fa-comments"></i>
+                        <span>${commentsCount}</span>
+                    </span>
+                </div>
+                <span class="issue-state-label ${opState.cls}">${opState.label}</span>
+            </div>
+            <div class="official-actions-bar">
+                <button type="button" class="mini-action-btn" onclick="openOfficialActionModal('${escapeHtml(issue.id)}')"><i class="fa-solid fa-truck-fast"></i> Ekip Sevk</button>
+                <button type="button" class="mini-action-btn" onclick="openOfficialActionModal('${escapeHtml(issue.id)}')"><i class="fa-solid fa-pen-to-square"></i> Müdahale Notu</button>
+                ${issue.status === 'resolved' ? `<button type="button" class="mini-action-btn ba-btn" onclick="openBeforeAfterModal('${escapeHtml(issue.id)}')"><i class="fa-solid fa-camera-rotate"></i> Öncesi/Sonrası</button>` : ''}
+            </div>
+        `;
+
+        itemNode.addEventListener('click', (e) => {
+            if (!e.target.closest('.mini-action-btn') && !e.target.closest('.engagement-like-btn')) {
+                focusOnIssue(issue.id);
+            }
+        });
+
+        listContainer.appendChild(itemNode);
+    });
+}
+
+function focusOnIssue(ticketId) {
+    const issue = AppState.issues.find(i => i.id === ticketId);
+    if (!issue || !AppState.mapInstance) return;
+
+    AppState.mapInstance.flyTo([issue.lat, issue.lng], 16, { duration: 1.2 });
+
+    setTimeout(() => {
+        const marker = AppState.markersMap.get(ticketId);
+        if (marker) {
+            if (typeof AppState.markerClusterGroup.zoomToShowLayer === 'function') {
+                AppState.markerClusterGroup.zoomToShowLayer(marker, () => {
+                    marker.openPopup();
+                });
+            } else {
+                marker.openPopup();
+            }
+        }
+    }, 1250);
+}
+
+function updateBentoStats() {
+    const total = AppState.issues.length;
+    const critical = AppState.issues.filter(i => i.severity === 'danger' && i.status !== 'resolved').length;
+    const planned = AppState.issues.filter(i => i.status !== 'resolved').length;
+    const resolved = AppState.issues.filter(i => i.status === 'resolved').length;
+    const breached = AppState.issues.filter(i => i.slaStatus === 'breached').length;
+
+    const elTotal = document.getElementById('stat-total-issues');
+    const elCrit = document.getElementById('stat-crit-issues');
+    const elPlanned = document.getElementById('stat-planned-issues');
+    const elResolved = document.getElementById('stat-resolved-issues');
+    const elBreached = document.getElementById('stat-sla-breached');
+
+    if (elTotal) elTotal.innerText = total;
+    if (elCrit) elCrit.innerText = critical;
+    if (elPlanned) elPlanned.innerText = planned;
+    if (elResolved) elResolved.innerText = resolved;
+    if (elBreached) elBreached.innerText = breached;
+}
+
+// =========================================================================
+// 10. YORUM / SAHA GÜNCELLEMESİ EKLEME (AUDIT & CITIZEN FEED)
+// =========================================================================
+function handleAddCommentFromPopup(ticketId) {
+    const input = document.getElementById(`popup-comment-input-${ticketId}`);
+    if (!input || !input.value.trim()) return;
+
+    const text = input.value.trim();
+    const author = AppState.currentRole === 'official' ? 'Yetkili Denetmen' : 'Vatandaş / Bölge Sakini';
+
+    addIssueComment(ticketId, text, author);
+    input.value = '';
+}
+
+function addIssueComment(ticketId, text, author) {
+    const issue = AppState.issues.find(i => i.id === ticketId);
+    if (!issue) return;
+
+    if (!issue.notes) issue.notes = [];
+
+    const now = new Date();
+    const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+
+    issue.notes.push({
+        author: author,
+        text: text,
+        date: timeStr
+    });
+
+    saveDatabase();
+    renderAll();
+    showToast(`${ticketId} için saha güncellemesi eklendi.`);
+
+    const marker = AppState.markersMap.get(ticketId);
+    if (marker && marker.isPopupOpen()) {
+        marker.openPopup();
+    }
+}
+
+// =========================================================================
+// 11. CİHAZDAN FOTOĞRAF YÜKLEME (BASE64 & ÖNİZLEME)
+// =========================================================================
+function handlePhotoFileInput(event, previewId, targetInputId) {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+        alert('Lütfen geçerli bir resim dosyası seçiniz.');
+        return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = function(e) {
+        const base64Data = e.target.result;
+
+        const targetInput = document.getElementById(targetInputId);
+        if (targetInput) targetInput.value = base64Data;
+
+        const previewImg = document.getElementById(previewId);
+        if (previewImg) {
+            previewImg.src = base64Data;
+            previewImg.style.display = 'block';
+        }
+        showToast('Fotoğraf başarıyla yüklendi ve eklendi.');
+    };
+    reader.readAsDataURL(file);
+}
+
+// =========================================================================
+// 12. YENİ SORUN BİLDİRİMİ & RATE LIMIT KORUMASI
+// =========================================================================
+function handleNewIssueSubmit(event) {
+    event.preventDefault();
+
+    const now = Date.now();
+    const timeSinceLast = (now - AppState.lastSubmissionTime) / 1000;
+    if (timeSinceLast < AppState.rateLimitCooldownSec) {
+        const remaining = Math.ceil(AppState.rateLimitCooldownSec - timeSinceLast);
+        showToast(`Güvenlik Koruması: Lütfen yeni bir bildirim için ${remaining} saniye bekleyin.`);
+        return;
+    }
+
+    const title = document.getElementById('new-issue-title').value.trim();
+    const desc = document.getElementById('new-issue-desc').value.trim();
+    const category = document.getElementById('new-issue-category').value;
+    const severity = document.getElementById('new-issue-severity').value;
+    const province = document.getElementById('new-issue-province').value.trim() || 'İzmir';
+    const district = document.getElementById('new-issue-district').value.trim() || 'Konak';
+    const address = document.getElementById('new-issue-address').value.trim();
+    const photoUrl = document.getElementById('new-issue-photo').value.trim();
+
+    if (!AppState.draftMarker) {
+        showToast('Lütfen önce haritaya tıklayarak sorunun kesin konumunu işaretleyin.');
+        return;
+    }
+
+    const coords = AppState.draftMarker.getLatLng();
+
+    const dupCheck = checkForDuplicateIssue(coords.lat, coords.lng, category);
+    if (dupCheck.isDuplicate) {
+        openDuplicateWarningModal(dupCheck.existingIssue, dupCheck.distance, () => {
+            proceedWithCreation(title, desc, category, severity, province, district, address, coords, photoUrl);
+        });
+        return;
+    }
+
+    proceedWithCreation(title, desc, category, severity, province, district, address, coords, photoUrl);
+}
+
+function proceedWithCreation(title, desc, category, severity, province, district, address, coords, photoUrl) {
+    const routeInfo = DEPARTMENT_ROUTING[category] || { department: 'Fen İşleri Dairesi Bşk.', subUnit: 'Genel Saha Şb.' };
+    const ticketId = `GPM-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const newRecord = {
+        id: ticketId,
+        title: title,
+        desc: desc,
+        category: category,
+        department: routeInfo.department,
+        subUnit: routeInfo.subUnit,
+        severity: severity,
+        status: 'open',
+        province: province,
+        district: district,
+        neighborhood: address.split(',')[0] || 'Merkez',
+        street: address,
+        lat: coords.lat,
+        lng: coords.lng,
+        createdAt: new Date().toISOString(),
+        assignedTeam: null,
+        workOrderNo: null,
+        reporter: AppState.currentRole === 'official' ? 'Belediye Saha Denetmeni' : 'Duyarlı Vatandaş',
+        reporterType: AppState.currentRole === 'official' ? 'official' : 'citizen',
+        votes: 1,
+        verified: AppState.currentRole === 'official',
+        photoBefore: photoUrl || 'https://images.unsplash.com/photo-1515162816999-a0c47dc192f7?auto=format&fit=crop&w=800&q=80',
+        photoAfter: null,
+        notes: [
+            { author: 'Sistem Kaydı', text: `Bildirim oluşturuldu. Otomatik olarak [${routeInfo.department}] sevk kuyruğuna alındı.`, date: 'Yeni' }
+        ]
+    };
+
+    AppState.issues.unshift(newRecord);
+    saveDatabase();
+
+    if (AppState.draftMarker) {
+        AppState.mapInstance.removeLayer(AppState.draftMarker);
+        AppState.draftMarker = null;
+    }
+
+    AppState.lastSubmissionTime = Date.now();
+    startCooldownTimer();
+
+    document.getElementById('new-issue-form').reset();
+    document.getElementById('new-issue-coords').value = '';
+    const previewImg = document.getElementById('new-issue-photo-preview');
+    if (previewImg) previewImg.style.display = 'none';
+
+    updateSlaStatuses();
+    renderAll();
+
+    setTimeout(() => focusOnIssue(ticketId), 400);
+    showToast(`Bildirim başarıyla kaydedildi! Bilet No: ${ticketId}`);
+}
+
+function startCooldownTimer() {
+    const strip = document.getElementById('cooldown-strip');
+    const timerText = document.getElementById('cooldown-timer-text');
+    if (!strip || !timerText) return;
+
+    strip.style.display = 'flex';
+    let remain = AppState.rateLimitCooldownSec;
+    timerText.innerText = `${remain}s`;
+
+    if (AppState.cooldownInterval) clearInterval(AppState.cooldownInterval);
+
+    AppState.cooldownInterval = setInterval(() => {
+        remain--;
+        if (remain <= 0) {
+            clearInterval(AppState.cooldownInterval);
+            strip.style.display = 'none';
+        } else {
+            timerText.innerText = `${remain}s`;
+        }
+    }, 1000);
+}
+
+function upvoteIssue(ticketId) {
+    const issue = AppState.issues.find(i => i.id === ticketId);
+    if (!issue) return;
+
+    issue.votes = (issue.votes || 0) + 1;
+    if (issue.votes >= 5) {
+        issue.verified = true;
+    }
+
+    saveDatabase();
+    renderAll();
+    showToast(`${ticketId} numaralı bildirim desteklendi! (Toplam Destek: ${issue.votes})`);
+}
+
+// =========================================================================
+// 13. YETKİLİ İŞ EMRİ & SAHA MÜDAHALE MODAL YÖNETİMİ
+// =========================================================================
+let activeModalIssueId = null;
+
+function openOfficialActionModal(ticketId) {
+    const issue = AppState.issues.find(i => i.id === ticketId);
+    if (!issue) return;
+
+    activeModalIssueId = ticketId;
+
+    document.getElementById('modal-wo-ticket-id').innerText = issue.id;
+    document.getElementById('modal-wo-title').innerText = issue.title;
+    document.getElementById('modal-wo-dept-select').value = issue.department;
+    document.getElementById('modal-wo-team-input').value = issue.assignedTeam || '';
+    document.getElementById('modal-wo-status-select').value = issue.status;
+    document.getElementById('modal-wo-photo-after').value = issue.photoAfter || '';
+    document.getElementById('modal-wo-new-note').value = '';
+
+    const previewImg = document.getElementById('modal-wo-photo-preview');
+    if (previewImg) {
+        if (issue.photoAfter) {
+            previewImg.src = issue.photoAfter;
+            previewImg.style.display = 'block';
+        } else {
+            previewImg.style.display = 'none';
+        }
+    }
+
+    const notesContainer = document.getElementById('modal-wo-notes-history');
+    notesContainer.innerHTML = '';
+    (issue.notes || []).forEach(n => {
+        const item = document.createElement('div');
+        item.className = 'note-history-item';
+        item.innerHTML = `<strong>${escapeHtml(n.author)} (${escapeHtml(n.date)}):</strong> <span>${escapeHtml(n.text)}</span>`;
+        notesContainer.appendChild(item);
+    });
+
+    document.getElementById('official-action-modal').classList.add('active');
+}
+
+function closeOfficialActionModal() {
+    document.getElementById('official-action-modal').classList.remove('active');
+    activeModalIssueId = null;
+}
+
+function saveOfficialActionChanges() {
+    if (!activeModalIssueId) return;
+    const issue = AppState.issues.find(i => i.id === activeModalIssueId);
+    if (!issue) return;
+
+    const newDept = document.getElementById('modal-wo-dept-select').value;
+    const newTeam = document.getElementById('modal-wo-team-input').value.trim();
+    const newStatus = document.getElementById('modal-wo-status-select').value;
+    const photoAfter = document.getElementById('modal-wo-photo-after').value.trim();
+    const noteText = document.getElementById('modal-wo-new-note').value.trim();
+
+    if (newDept !== issue.department) {
+        issue.notes.push({
+            author: 'Yönetici',
+            text: `İlgili birim değiştirildi: [${issue.department}] -> [${newDept}]`,
+            date: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        });
+        issue.department = newDept;
+    }
+
+    if (newTeam && newTeam !== issue.assignedTeam) {
+        issue.assignedTeam = newTeam;
+        if (!issue.workOrderNo) {
+            issue.workOrderNo = `WO-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+        }
+        if (issue.status === 'open') issue.status = 'dispatched';
+        issue.notes.push({
+            author: 'Sevk Masası',
+            text: `[${newTeam}] yönlendirildi. İş Emri: ${issue.workOrderNo}`,
+            date: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        });
+    }
+
+    if (newStatus === 'resolved') {
+        issue.status = 'resolved';
+        if (!issue.resolvedAt) issue.resolvedAt = new Date().toISOString();
+        if (photoAfter) issue.photoAfter = photoAfter;
+        else if (!issue.photoAfter) {
+            issue.photoAfter = 'https://images.unsplash.com/photo-1541888946425-d0fbb186c5f7?auto=format&fit=crop&w=800&q=80';
+        }
+        issue.notes.push({
+            author: 'Saha Ekibi',
+            text: 'Müdahale tamamlandı. Çözüm fotoğrafları ve teknik rapor onaylandı.',
+            date: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        });
+    } else {
+        issue.status = newStatus;
+    }
+
+    if (noteText) {
+        issue.notes.push({
+            author: 'Denetmen Notu',
+            text: noteText,
+            date: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        });
+    }
+
+    saveDatabase();
+    updateSlaStatuses();
+    renderAll();
+    closeOfficialActionModal();
+    showToast(`${issue.id} iş emri güncellendi.`);
+}
+
+// =========================================================================
+// 14. ÖNCESİ & SONRASI (BEFORE & AFTER) SLIDER MODALI
+// =========================================================================
+function openBeforeAfterModal(ticketId) {
+    const issue = AppState.issues.find(i => i.id === ticketId);
+    if (!issue || !issue.photoBefore || !issue.photoAfter) {
+        showToast('Bu kayıt için karşılaştırma fotoğrafı henüz yüklenmemiş.');
+        return;
+    }
+
+    AppState.currentBeforeAfterIssue = issue;
+
+    document.getElementById('ba-modal-ticket-id').innerText = issue.id;
+    document.getElementById('ba-modal-title').innerText = issue.title;
+
+    const layerBefore = document.getElementById('ba-layer-before');
+    const layerAfter = document.getElementById('ba-layer-after');
+
+    layerBefore.style.backgroundImage = `url('${issue.photoBefore}')`;
+    layerAfter.style.backgroundImage = `url('${issue.photoAfter}')`;
+
+    setBeforeAfterDivider(50);
+    document.getElementById('before-after-modal').classList.add('active');
+}
+
+function closeBeforeAfterModal() {
+    document.getElementById('before-after-modal').classList.remove('active');
+    AppState.currentBeforeAfterIssue = null;
+}
+
+function setBeforeAfterDivider(percent) {
+    const layerAfter = document.getElementById('ba-layer-after');
+    const handleLine = document.getElementById('ba-handle-line');
+    if (layerAfter && handleLine) {
+        layerAfter.style.width = `${percent}%`;
+        handleLine.style.left = `${percent}%`;
+    }
+}
+
+function handleBeforeAfterSliderMove(event) {
+    const container = document.getElementById('before-after-container-elem');
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const clientX = event.clientX || (event.touches && event.touches[0].clientX);
+    if (!clientX) return;
+
+    let pos = ((clientX - rect.left) / rect.width) * 100;
+    pos = Math.max(0, Math.min(100, pos));
+    setBeforeAfterDivider(pos);
+}
+
+// =========================================================================
+// 15. MÜKERRER BİLDİRİM UYARI MODALI
+// =========================================================================
+let duplicateResolveCallback = null;
+
+function openDuplicateWarningModal(existingIssue, distance, onProceedAnyway) {
+    duplicateResolveCallback = onProceedAnyway;
+
+    document.getElementById('dup-existing-id').innerText = existingIssue.id;
+    document.getElementById('dup-existing-title').innerText = existingIssue.title;
+    document.getElementById('dup-distance-val').innerText = `${distance} metre`;
+
+    document.getElementById('duplicate-warning-modal').classList.add('active');
+}
+
+function closeDuplicateModal() {
+    document.getElementById('duplicate-warning-modal').classList.remove('active');
+    duplicateResolveCallback = null;
+}
+
+function upvoteExistingFromModal() {
+    const existingId = document.getElementById('dup-existing-id').innerText;
+    upvoteIssue(existingId);
+    closeDuplicateModal();
+    focusOnIssue(existingId);
+}
+
+function forceCreateNewIssue() {
+    if (typeof duplicateResolveCallback === 'function') {
+        duplicateResolveCallback();
+    }
+    closeDuplicateModal();
+}
+
+// =========================================================================
+// 16. BÖLGE ÇİZİMİ / POLİGON ALAN ANALİZİ
+// =========================================================================
+function togglePolygonDrawMode() {
+    AppState.isDrawingPolygon = !AppState.isDrawingPolygon;
+    const hudBtn = document.getElementById('hud-btn-polygon-draw');
+
+    if (AppState.isDrawingPolygon) {
+        AppState.polygonPoints = [];
+        if (AppState.polygonFilterLayer) {
+            AppState.mapInstance.removeLayer(AppState.polygonFilterLayer);
+            AppState.polygonFilterLayer = null;
+        }
+        hudBtn.classList.add('active');
+        showToast('Poligon Çizim Modu: Haritada köşe noktalarını işaretleyin, bitirmek için "Alanı Kapat & Analiz Et" butonuna basın.');
+
+        const finishBtn = document.getElementById('btn-finish-polygon');
+        if (finishBtn) finishBtn.style.display = 'inline-flex';
+        const bar = document.getElementById('polygon-analysis-bar');
+        if (bar) bar.classList.add('visible');
+    } else {
+        hudBtn.classList.remove('active');
+        clearPolygonFilter();
+    }
+}
+
+function addPolygonPoint(latlng) {
+    AppState.polygonPoints.push([latlng.lat, latlng.lng]);
+
+    if (AppState.polygonFilterLayer) {
+        AppState.mapInstance.removeLayer(AppState.polygonFilterLayer);
+    }
+
+    if (AppState.polygonPoints.length === 1) {
+        AppState.polygonFilterLayer = L.circleMarker(latlng, { radius: 6, color: '#2563eb', fillColor: '#2563eb', fillOpacity: 0.85 }).addTo(AppState.mapInstance);
+    } else if (AppState.polygonPoints.length === 2) {
+        AppState.polygonFilterLayer = L.polyline(AppState.polygonPoints, { color: '#2563eb', weight: 3, dashArray: '6, 6' }).addTo(AppState.mapInstance);
+    } else {
+        AppState.polygonFilterLayer = L.polygon(AppState.polygonPoints, {
+            color: '#2563eb',
+            fillColor: '#3b82f6',
+            fillOpacity: 0.16,
+            weight: 2
+        }).addTo(AppState.mapInstance);
+    }
+
+    showToast(`Köşe noktası eklendi (${AppState.polygonPoints.length}. nokta).`);
+}
+
+function finalizePolygonArea() {
+    if (AppState.polygonPoints.length < 3) {
+        showToast('Poligon oluşturmak için en az 3 nokta işaretlemelisiniz.');
+        return;
+    }
+
+    AppState.isDrawingPolygon = false;
+    document.getElementById('hud-btn-polygon-draw').classList.remove('active');
+
+    const finishBtn = document.getElementById('btn-finish-polygon');
+    if (finishBtn) finishBtn.style.display = 'none';
+
+    const filtered = getFilteredIssues();
+
+    const bar = document.getElementById('polygon-analysis-bar');
+    const countSpan = document.getElementById('polygon-issue-count');
+    if (bar && countSpan) {
+        bar.classList.add('visible');
+        countSpan.innerText = `${filtered.length} adet vaka analiz edildi (${AppState.polygonPoints.length} köşeli poligon)`;
+    }
+
+    renderAll();
+    showToast(`Bölge analizi tamamlandı: Seçili sınır içinde ${filtered.length} vaka tespit edildi.`);
+}
+
+function clearPolygonFilter() {
+    AppState.polygonPoints = [];
+    AppState.isDrawingPolygon = false;
+    document.getElementById('hud-btn-polygon-draw')?.classList.remove('active');
+
+    if (AppState.polygonFilterLayer) {
+        AppState.mapInstance.removeLayer(AppState.polygonFilterLayer);
+        AppState.polygonFilterLayer = null;
+    }
+    const bar = document.getElementById('polygon-analysis-bar');
+    if (bar) bar.classList.remove('visible');
+
+    const finishBtn = document.getElementById('btn-finish-polygon');
+    if (finishBtn) finishBtn.style.display = 'none';
+
+    renderAll();
+    showToast('Bölge filtresi kaldırıldı, tüm harita gösteriliyor.');
+}
+
+function isPointInsidePolygon(point, vs) {
+    const x = point[0], y = point[1];
+    let inside = false;
+    for (let i = 0, j = vs.length - 1; i < vs.length; j = i++) {
+        const xi = vs[i][0], yi = vs[i][1];
+        const xj = vs[j][0], yj = vs[j][1];
+        const intersect = ((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+        if (intersect) inside = !inside;
+    }
+    return inside;
+}
+
+// =========================================================================
+// 17. ISI HARİTASI (HEATMAP) TOGGLE
+// =========================================================================
+function toggleHeatmap() {
+    AppState.isHeatmapActive = !AppState.isHeatmapActive;
+    const btn = document.getElementById('hud-btn-heatmap');
+
+    if (AppState.isHeatmapActive) {
+        btn.classList.add('toggle-active');
+        renderHeatmap();
+        showToast('Sorun yoğunluğu ısı haritası açıldı.');
+    } else {
+        btn.classList.remove('toggle-active');
+        if (AppState.heatLayer) {
+            AppState.mapInstance.removeLayer(AppState.heatLayer);
+            AppState.heatLayer = null;
+        }
+        showToast('Isı haritası kapatıldı.');
+    }
+}
+
+function renderHeatmap() {
+    if (AppState.heatLayer) {
+        AppState.mapInstance.removeLayer(AppState.heatLayer);
+    }
+    const filtered = getFilteredIssues();
+    const heatData = filtered.map(i => [
+        i.lat,
+        i.lng,
+        i.severity === 'danger' ? 1.0 : (i.severity === 'warning' ? 0.6 : 0.3)
+    ]);
+
+    if (typeof L.heatLayer === 'function') {
+        AppState.heatLayer = L.heatLayer(heatData, {
+            radius: 28,
+            blur: 18,
+            maxZoom: 17,
+            gradient: { 0.2: '#2563eb', 0.5: '#f59e0b', 0.8: '#ef4444', 1.0: '#b91c1c' }
+        }).addTo(AppState.mapInstance);
+    }
+}
+
+// =========================================================================
+// 18. BENTO GRİD YÖNETİCİ ÖZETİ (EXECUTIVE DASHBOARD & 3 GRAFİK & TOP 5)
+// =========================================================================
+function openExecutiveDashboardModal() {
+    document.getElementById('executive-dashboard-modal').classList.add('active');
+    setTimeout(renderExecutiveCharts, 150);
+}
+
+function closeExecutiveDashboardModal() {
+    document.getElementById('executive-dashboard-modal').classList.remove('active');
+}
+
+function renderExecutiveCharts() {
+    const total = AppState.issues.length;
+    const resolvedIssues = AppState.issues.filter(i => i.status === 'resolved');
+    const resolvedCount = resolvedIssues.length;
+    const resolutionRate = total > 0 ? Math.round((resolvedCount / total) * 100) : 0;
+
+    document.getElementById('dash-resolution-rate').innerText = `%${resolutionRate}`;
+    document.getElementById('dash-total-active').innerText = total - resolvedCount;
+
+    let totalSolveHours = 0;
+    let validSolveCount = 0;
+
+    resolvedIssues.forEach(issue => {
+        if (issue.resolvedAt && issue.createdAt) {
+            const diffHours = (new Date(issue.resolvedAt) - new Date(issue.createdAt)) / (3600 * 1000);
+            if (diffHours > 0) {
+                totalSolveHours += diffHours;
+                validSolveCount++;
+            }
+        }
+    });
+
+    const avgSolveTimeStr = validSolveCount > 0 ? `${(totalSolveHours / validSolveCount).toFixed(1)} Saat` : '16.8 Saat';
+    document.getElementById('dash-avg-solve-time').innerText = avgSolveTimeStr;
+
+    const critCount = AppState.issues.filter(i => i.severity === 'danger' && i.status !== 'resolved').length;
+    const breachedCount = AppState.issues.filter(i => i.slaStatus === 'breached').length;
+    const crisisScore = Math.min(100, Math.round((critCount * 6) + (breachedCount * 8) + 24));
+
+    const scoreElem = document.getElementById('dash-crisis-score');
+    if (scoreElem) scoreElem.innerText = crisisScore;
+
+    const top5Container = document.getElementById('dash-top5-tbody');
+    if (top5Container) {
+        top5Container.innerHTML = '';
+        const top5List = [...AppState.issues]
+            .filter(i => i.status !== 'resolved')
+            .sort((a, b) => (b.aiScore || 0) - (a.aiScore || 0))
+            .slice(0, 5);
+
+        top5List.forEach(issue => {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><span class="ticket-tag">${escapeHtml(issue.id)}</span></td>
+                <td>
+                    <span class="dash-top5-title">${escapeHtml(issue.title)}</span>
+                    <span class="dash-top5-sub">${escapeHtml(issue.district)} / ${escapeHtml(issue.neighborhood)}</span>
+                </td>
+                <td><span class="dash-top5-dept">${escapeHtml(formatShortDepartment(issue.department))}</span></td>
+                <td><span class="ai-priority-badge">%${issue.aiScore}</span></td>
+                <td>${formatSlaBadge(issue)}</td>
+            `;
+            tr.onclick = () => {
+                closeExecutiveDashboardModal();
+                focusOnIssue(issue.id);
+            };
+            top5Container.appendChild(tr);
+        });
+    }
+
+    const deptLabels = Object.keys(DEPARTMENT_ROUTING).map(k => DEPARTMENT_ROUTING[k].department.split(' ')[0]);
+    const deptCounts = Object.keys(DEPARTMENT_ROUTING).map(k => {
+        const dName = DEPARTMENT_ROUTING[k].department;
+        return AppState.issues.filter(i => i.department === dName && i.status !== 'resolved').length;
+    });
+
+    const ctxDept = document.getElementById('chart-dept-workload').getContext('2d');
+    if (AppState.deptChart) AppState.deptChart.destroy();
+    AppState.deptChart = new Chart(ctxDept, {
+        type: 'bar',
+        data: {
+            labels: deptLabels,
+            datasets: [{
+                label: 'Açık İş Sayısı',
+                data: deptCounts,
+                backgroundColor: ['#ef4444', '#10b981', '#f59e0b', '#8b5cf6', '#dc2626', '#06b6d4', '#2563eb'],
+                borderRadius: 6
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: { legend: { display: false } },
+            scales: {
+                y: { ticks: { color: '#64748b', font: { size: 11 } }, grid: { color: '#e2e8f0' } },
+                x: { ticks: { color: '#64748b', font: { size: 10 } }, grid: { display: false } }
+            }
+        }
+    });
+
+    const ctxSev = document.getElementById('chart-severity-dist').getContext('2d');
+    if (AppState.severityChart) AppState.severityChart.destroy();
+    AppState.severityChart = new Chart(ctxSev, {
+        type: 'doughnut',
+        data: {
+            labels: ['Kritik', 'Orta Risk', 'Düşük', 'Çözüldü'],
+            datasets: [{
+                data: [
+                    AppState.issues.filter(i => i.severity === 'danger' && i.status !== 'resolved').length,
+                    AppState.issues.filter(i => i.severity === 'warning' && i.status !== 'resolved').length,
+                    AppState.issues.filter(i => i.severity === 'info' && i.status !== 'resolved').length,
+                    resolvedCount
+                ],
+                backgroundColor: ['#ef4444', '#f59e0b', '#2563eb', '#10b981'],
+                borderWidth: 2,
+                borderColor: '#ffffff'
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { position: 'bottom', labels: { color: '#475569', font: { size: 10.5 } } }
+            }
+        }
+    });
+
+    const ctxTrend = document.getElementById('chart-weekly-trend').getContext('2d');
+    if (AppState.trendChart) AppState.trendChart.destroy();
+    AppState.trendChart = new Chart(ctxTrend, {
+        type: 'line',
+        data: {
+            labels: ['Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt', 'Paz'],
+            datasets: [
+                {
+                    label: 'Yeni Bildirimler',
+                    data: [12, 19, 15, 24, 18, 14, 21],
+                    borderColor: '#2563eb',
+                    backgroundColor: 'rgba(37, 99, 235, 0.08)',
+                    tension: 0.35,
+                    fill: true
+                },
+                {
+                    label: 'Çözülen Vakalar',
+                    data: [8, 14, 12, 20, 16, 11, 17],
+                    borderColor: '#10b981',
+                    backgroundColor: 'rgba(16, 185, 129, 0.08)',
+                    tension: 0.35,
+                    fill: true
+                }
+            ]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { labels: { color: '#475569', font: { size: 10.5 } } }
+            },
+            scales: {
+                y: { ticks: { color: '#64748b', font: { size: 10.5 } }, grid: { color: '#e2e8f0' } },
+                x: { ticks: { color: '#64748b', font: { size: 10.5 } }, grid: { display: false } }
+            }
+        }
+    });
+}
+
+// =========================================================================
+// 19. RESMİ BRİFİNG RAPORU (PRINT / PDF EXPORT)
+// =========================================================================
+function generateOfficialBriefingReport() {
+    const filtered = getFilteredIssues();
+    const now = new Date();
+    const reportDateStr = `${String(now.getDate()).padStart(2, '0')}.${String(now.getMonth() + 1).padStart(2, '0')}.${now.getFullYear()} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const reportNo = `RAPOR-NPM-2026/${Math.floor(100 + Math.random() * 900)}`;
+
+    const total = filtered.length;
+    const critical = filtered.filter(i => i.severity === 'danger' && i.status !== 'resolved').length;
+    const resolved = filtered.filter(i => i.status === 'resolved').length;
+    const breached = filtered.filter(i => i.slaStatus === 'breached').length;
+    const resolutionRate = total > 0 ? Math.round((resolved / total) * 100) : 0;
+
+    document.getElementById('rep-meta-no').innerText = reportNo;
+    document.getElementById('rep-meta-date').innerText = reportDateStr;
+    document.getElementById('rep-meta-scope').innerText = AppState.polygonPoints.length >= 3 ? 'Seçili Poligon Alanı (Mikro Saha Analizi)' : 'T.C. Genel Saha Haritası (Tüm Bölgeler)';
+    document.getElementById('rep-meta-officer').innerText = 'Mühendis H. Yılmaz - Saha Koordinasyon Müdürü';
+
+    document.getElementById('rep-summary-text').innerHTML = `
+        İşbu resmi brifing raporu; <strong>National Problem Map (NPM)</strong> Akıllı Şehir ve Kentsel Risk Analiz Sistemi üzerinden anlık olarak derlenmiştir.
+        Kapsam dahilindeki sahada toplam <strong>${total}</strong> vaka saptanmış olup; bunların <strong>${critical}</strong> adedi acil müdahale gerektiren yüksek riskli kategoridedir.
+        Genel çözüm başarı oranı <strong>%${resolutionRate}</strong> seviyesinde gerçekleşirken, <strong>${breached}</strong> adet vaka resmi SLA müdahale süresini aşmıştır.
+    `;
+
+    const tableBody = document.getElementById('rep-table-rows');
+    tableBody.innerHTML = '';
+
+    filtered.forEach((item, index) => {
+        const row = document.createElement('tr');
+        row.innerHTML = `
+            <td style="text-align:center;">${index + 1}</td>
+            <td style="font-weight:bold;">${escapeHtml(item.id)}</td>
+            <td>${escapeHtml(item.title)}</td>
+            <td>${escapeHtml(item.province)} / ${escapeHtml(item.district)}</td>
+            <td>${escapeHtml(item.category)}</td>
+            <td>${escapeHtml(item.department)}</td>
+            <td style="font-weight:bold; color:${item.severity === 'danger' ? '#b91c1c' : '#000'};">${escapeHtml(item.severity.toUpperCase())}</td>
+            <td>${item.status === 'resolved' ? 'ÇÖZÜLDÜ' : (item.status === 'dispatched' ? 'EKİP SAHADA' : 'PLANLAMADA')}</td>
+            <td style="font-weight:bold; color:${item.slaStatus === 'breached' ? '#b91c1c' : '#15803d'};">
+                ${item.slaStatus === 'breached' ? 'SLA İHLALİ' : 'UYGUN'}
+            </td>
+        `;
+        tableBody.appendChild(row);
+    });
+
+    document.body.classList.add('report-preview-active');
+    showToast('Resmi brifing raporu derlendi. Yazdırma penceresi açılıyor...');
+
+    setTimeout(() => {
+        window.print();
+    }, 400);
+}
+
+function closeReportPreview() {
+    document.body.classList.remove('report-preview-active');
+}
+
+// =========================================================================
+// 20. CBS (COĞRAFİ BİLGİ SİSTEMLERİ) DIŞA / İÇE AKTARIM (ArcGIS / QGIS)
+// =========================================================================
+function exportGeoJSON() {
+    const geoJsonObject = {
+        type: 'FeatureCollection',
+        metadata: {
+            platform: 'National Problem Map (NPM) GovTech Command Center v6.0',
+            timestamp: new Date().toISOString(),
+            totalFeatures: AppState.issues.length
+        },
+        features: AppState.issues.map(issue => ({
+            type: 'Feature',
+            geometry: {
+                type: 'Point',
+                coordinates: [issue.lng, issue.lat]
+            },
+            properties: {
+                ticketId: issue.id,
+                title: issue.title,
+                description: issue.desc,
+                category: issue.category,
+                department: issue.department,
+                subUnit: issue.subUnit,
+                severity: issue.severity,
+                status: issue.status,
+                slaStatus: issue.slaStatus,
+                province: issue.province,
+                district: issue.district,
+                neighborhood: issue.neighborhood,
+                street: issue.street,
+                votes: issue.votes,
+                verified: issue.verified,
+                assignedTeam: issue.assignedTeam || '',
+                workOrderNo: issue.workOrderNo || '',
+                createdAt: issue.createdAt,
+                resolvedAt: issue.resolvedAt || ''
+            }
+        }))
+    };
+
+    downloadFile(
+        JSON.stringify(geoJsonObject, null, 2),
+        `NPM_CBS_EXPORT_${Date.now()}.geojson`,
+        'application/geo+json'
+    );
+    showToast('CBS uyumlu GeoJSON başarıyla indirildi (ArcGIS & QGIS).');
+}
+
+function exportCSV() {
+    const headers = [
+        'TicketID', 'Title', 'Category', 'Department', 'Severity', 'Status',
+        'SLA_Status', 'Province', 'District', 'Neighborhood', 'Street',
+        'Latitude', 'Longitude', 'Votes', 'AssignedTeam', 'CreatedAt'
+    ];
+
+    const rows = AppState.issues.map(i => [
+        `"${i.id}"`,
+        `"${(i.title || '').replace(/"/g, '""')}"`,
+        `"${i.category}"`,
+        `"${i.department}"`,
+        `"${i.severity}"`,
+        `"${i.status}"`,
+        `"${i.slaStatus}"`,
+        `"${i.province}"`,
+        `"${i.district}"`,
+        `"${(i.neighborhood || '').replace(/"/g, '""')}"`,
+        `"${(i.street || '').replace(/"/g, '""')}"`,
+        i.lat,
+        i.lng,
+        i.votes || 0,
+        `"${i.assignedTeam || ''}"`,
+        `"${i.createdAt}"`
+    ]);
+
+    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+    downloadFile(csvContent, `NPM_RAPOR_TABLO_${Date.now()}.csv`, 'text/csv;charset=utf-8;');
+    showToast('Kurumsal CSV tablosu indirildi.');
+}
+
+function exportJSONBackup() {
+    downloadFile(
+        JSON.stringify(AppState.issues, null, 2),
+        `NPM_SISTEM_YEDEGI_${Date.now()}.json`,
+        'application/json'
+    );
+    showToast('Sistem veritabanı yedeği (.json) indirildi.');
+}
+
+function importDataFile(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = function(e) {
+        try {
+            const parsed = JSON.parse(e.target.result);
+
+            if (parsed.type === 'FeatureCollection' && Array.isArray(parsed.features)) {
+                const converted = parsed.features.map(f => {
+                    const p = f.properties || {};
+                    const coords = f.geometry && f.geometry.coordinates ? f.geometry.coordinates : [27.14, 38.42];
+                    return {
+                        id: p.ticketId || `GPM-IMP-${Math.floor(1000 + Math.random() * 9000)}`,
+                        title: p.title || 'İçe Aktarılan Vaka',
+                        desc: p.description || '',
+                        category: p.category || 'Altyapı & Yol Güvenliği',
+                        department: p.department || 'Fen İşleri Dairesi Bşk.',
+                        subUnit: p.subUnit || 'Genel Saha',
+                        severity: p.severity || 'warning',
+                        status: p.status || 'open',
+                        province: p.province || 'İzmir',
+                        district: p.district || 'Merkez',
+                        neighborhood: p.neighborhood || '',
+                        street: p.street || '',
+                        lat: coords[1],
+                        lng: coords[0],
+                        votes: p.votes || 1,
+                        verified: Boolean(p.verified),
+                        createdAt: p.createdAt || new Date().toISOString(),
+                        notes: []
+                    };
+                });
+
+                AppState.issues = [...converted, ...AppState.issues];
+                saveDatabase();
+                updateSlaStatuses();
+                renderAll();
+                showToast(`${converted.length} adet GeoJSON CBS kaydı başarıyla yüklendi.`);
+            } else if (Array.isArray(parsed)) {
+                AppState.issues = parsed;
+                saveDatabase();
+                updateSlaStatuses();
+                renderAll();
+                showToast(`${parsed.length} adet kayıt veritabanına senkronize edildi.`);
+            } else {
+                throw new Error('Geçersiz veri yapısı.');
+            }
+        } catch (err) {
+            alert('Hata: Dosya formatı çözümlenemedi. Lütfen geçerli bir GeoJSON veya JSON dosyası seçiniz.');
+        }
+    };
+    reader.readAsText(file);
+}
+
+function downloadFile(content, fileName, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(link.href);
+}
+
+// =========================================================================
+// 21. BİLET TAKİP & DEEP LINK (#ticket=GPM-2026-XXXX)
+// =========================================================================
+function copyTicketDeepLink(ticketId) {
+    const fullUrl = `${window.location.origin}${window.location.pathname}#ticket=${ticketId}`;
+    window.location.hash = `ticket=${ticketId}`;
+
+    if (navigator.clipboard) {
+        navigator.clipboard.writeText(fullUrl).then(() => {
+            showToast(`Bilet takip linki panoya kopyalandı: ${ticketId}`);
+        });
+    } else {
+        showToast(`Bilet Kodu: ${ticketId}`);
+    }
+}
+
+function checkUrlHashDeepLink() {
+    const hash = window.location.hash;
+    if (hash && hash.startsWith('#ticket=')) {
+        const ticketId = hash.replace('#ticket=', '').trim();
+        setTimeout(() => {
+            focusOnIssue(ticketId);
+            showToast(`Bilet takip numarasına odaklanıldı: ${ticketId}`);
+        }, 800);
+    }
+}
+
+function handleTicketSearchInput(val) {
+    AppState.searchQuery = val.trim();
+    renderAll();
+}
+
+// =========================================================================
+// 22. CANLI SAHA TELEMETRİ BARI & TOAST BİLDİRİMLERİ
+// =========================================================================
+function initLiveTicker() {
+    const ticker = document.getElementById('ticker-clock');
+    if (ticker) {
+        const updateClock = () => {
+            const now = new Date();
+            ticker.innerText = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+        };
+        updateClock();
+        setInterval(updateClock, 1000);
+    }
+}
+
+function showToast(message) {
+    const container = document.getElementById('gov-toast-container');
+    if (!container) return;
+
+    const toast = document.createElement('div');
+    toast.className = 'gov-toast-item';
+    toast.innerText = message;
+    container.appendChild(toast);
+
+    setTimeout(() => {
+        toast.style.opacity = '0';
+        toast.style.transform = 'translateY(-8px)';
+        setTimeout(() => toast.remove(), 250);
+    }, 3500);
+}
+
+function updateRoutingPreview(catName) {
+    const info = DEPARTMENT_ROUTING[catName];
+    const preview = document.getElementById('routing-dept-preview');
+    if (!preview || !info) return;
+
+    preview.innerHTML = `
+        <i class="${info.icon}" style="color:${info.color}; font-size:17px;"></i>
+        <div class="routing-preview-text">
+            <strong>${escapeHtml(info.department)}</strong>
+            <span>${escapeHtml(info.subUnit)}</span>
+        </div>
+    `;
+}
+
+function toggleSidebar() {
+    const sidebar = document.querySelector('.gpm-sidebar');
+    if (sidebar) sidebar.classList.toggle('open');
+}
+
+// =========================================================================
+// 23. ETKİNLİK DİNLEYİCİLERİ (EVENT LISTENERS)
+// =========================================================================
+function setupEventListeners() {
+    document.querySelectorAll('.cat-pill').forEach(pill => {
+        pill.addEventListener('click', function() {
+            document.querySelectorAll('.cat-pill').forEach(p => p.classList.remove('active'));
+            this.classList.add('active');
+            AppState.categoryFilter = this.dataset.cat;
+            renderAll();
+        });
+    });
+
+    document.querySelectorAll('.nav-tab-btn').forEach(btn => {
+        btn.addEventListener('click', function() {
+            document.querySelectorAll('.nav-tab-btn').forEach(b => b.classList.remove('active'));
+            document.querySelectorAll('.sidebar-tab-content-panel').forEach(p => p.style.display = 'none');
+
+            this.classList.add('active');
+            const targetPanel = document.getElementById(this.dataset.target);
+            if (targetPanel) targetPanel.style.display = 'flex';
+        });
+    });
+
+    const catSelect = document.getElementById('new-issue-category');
+    if (catSelect) {
+        catSelect.addEventListener('change', (e) => updateRoutingPreview(e.target.value));
+        updateRoutingPreview(catSelect.value);
+    }
+
+    window.addEventListener('hashchange', checkUrlHashDeepLink);
+
+    const sliderContainer = document.getElementById('before-after-container-elem');
+    if (sliderContainer) {
+        let isDragging = false;
+        sliderContainer.addEventListener('mousedown', () => isDragging = true);
+        window.addEventListener('mouseup', () => isDragging = false);
+        window.addEventListener('mousemove', (e) => {
+            if (isDragging) handleBeforeAfterSliderMove(e);
+        });
+
+        sliderContainer.addEventListener('touchstart', () => isDragging = true);
+        window.addEventListener('touchend', () => isDragging = false);
+        window.addEventListener('touchmove', (e) => {
+            if (isDragging) handleBeforeAfterSliderMove(e);
+        });
+    }
+}
